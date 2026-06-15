@@ -672,7 +672,7 @@ ggml_tensor * llm_build_context::llm_build_norm(
               llm_norm_type   type,
          const llm_build_cb & cb, int il, float scale_eps) {
 
-    if (type == LLM_NORM_RMS && mw) {
+    if (hparams.use_fused_norm && type == LLM_NORM_RMS && mw) {
         cur = ggml_fused_rms_norm(ctx, cur, mw, scale_eps * hparams.f_norm_rms_eps);
         if (mb) {
             cb(cur, "fused_norm", il);
@@ -1127,7 +1127,7 @@ llm_expert_gating_func_type   gating_op,
         ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        if (lctx.model.arch == LLM_ARCH_LAGUNA) {
+        if (lctx.model.arch == LLM_ARCH_LAGUNA || lctx.model.arch == LLM_ARCH_LFM2MOE) {
             weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5f, INFINITY);
             cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
         } else if (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_STEP35) {
@@ -2427,6 +2427,11 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_QWEN3NEXT:
             {
                 result = llm.build_qwen3next();
+            } break;
+        case LLM_ARCH_LFM2:
+        case LLM_ARCH_LFM2MOE:
+            {
+                result = llm.build_lfm2();
             } break;
         case LLM_ARCH_QWEN35MOE:
             {

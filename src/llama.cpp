@@ -1024,7 +1024,7 @@ static bool llama_kv_cache_init(
                 cache.k_l.push_back(nullptr);
                 cache.v_l.push_back(nullptr);
                 LLAMA_LOG_DEBUG("=== Created recurrent cache %s as %ld x %ld x %ld x %ld\n", s->name, s->ne[0], s->ne[1], s->ne[2], s->ne[3]);
-                if (split_cache && model.layers[i].ssm_out->extra) {
+                if (split_cache && model.layers[i].ssm_out && model.layers[i].ssm_out->extra) {
                     auto split_ssm_out = (const ggml_split_tensor_t *)model.layers[i].ssm_out->extra;
                     GGML_ASSERT(split_ssm_out);
                     int num_v_heads = hparams.ssm_dt_rank;
@@ -3155,7 +3155,7 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             ow_size = size;
             continue;
         }
-        if (name == "output_norm.weight") {
+        if (name == "output_norm.weight" || name == "token_embd_norm.weight") {
             continue;
         }
         if (model.arch == LLM_ARCH_GEMMA4) {
@@ -7519,6 +7519,8 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_LFM2:
+        case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_PHI2:
         case LLM_ARCH_PHI3:
         case LLM_ARCH_GEMMA:
