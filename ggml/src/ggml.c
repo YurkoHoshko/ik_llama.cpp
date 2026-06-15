@@ -7896,6 +7896,35 @@ struct ggml_tensor * ggml_moe_up_gate(
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids,
             enum   ggml_unary_op  op) {
+#if !GGML_USE_IQK_MULMAT
+    struct ggml_tensor * fallback_up;
+    struct ggml_tensor * fallback_gate;
+
+    if (as_gate) {
+        fallback_up   = ggml_mul_mat_id(ctx, as_up,   b, ids);
+        fallback_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
+    } else {
+        GGML_ASSERT(as_up->ne[1] % 2 == 0);
+        struct ggml_tensor * result_gate_up = ggml_mul_mat_id(ctx, as_up, b, ids);
+        const int64_t n_ff = result_gate_up->ne[0]/2;
+
+        fallback_gate = ggml_view_4d(ctx, result_gate_up, n_ff, result_gate_up->ne[1], result_gate_up->ne[2], result_gate_up->ne[3],
+                result_gate_up->nb[1], result_gate_up->nb[2], result_gate_up->nb[3], 0);
+        fallback_up = ggml_view_4d(ctx, result_gate_up, n_ff, result_gate_up->ne[1], result_gate_up->ne[2], result_gate_up->ne[3],
+                result_gate_up->nb[1], result_gate_up->nb[2], result_gate_up->nb[3], n_ff*result_gate_up->nb[0]);
+
+        if (op != GGML_UNARY_OP_SWIGLU_OAI) {
+            fallback_gate = ggml_cont(ctx, fallback_gate);
+            fallback_up   = ggml_cont(ctx, fallback_up);
+        }
+    }
+
+    if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+        return ggml_swiglu_oai(ctx, fallback_gate, fallback_up, 1.702f, 7.0f);
+    }
+    return ggml_fused_mul_unary(ctx, fallback_gate, fallback_up, op);
+#endif
+
     if (as_gate && (as_up->type != as_gate->type || !ggml_are_same_shape(as_up, as_gate))) {
         struct ggml_tensor * result_up   = ggml_mul_mat_id(ctx, as_up,   b, ids);
         struct ggml_tensor * result_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
@@ -7944,6 +7973,51 @@ struct ggml_tensor * ggml_moe_up_gate_ext(
             struct ggml_tensor  * as_up_b,
             struct ggml_tensor  * as_gate_b,
             enum   ggml_unary_op  op) {
+
+#if !GGML_USE_IQK_MULMAT
+    struct ggml_tensor * fallback_up;
+    struct ggml_tensor * fallback_gate;
+
+    if (as_gate) {
+        fallback_up = ggml_mul_mat_id(ctx, as_up, b, ids);
+        if (as_up_b) {
+            fallback_up = ggml_add_id(ctx, fallback_up, as_up_b, ids);
+        }
+
+        fallback_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
+        if (as_gate_b) {
+            fallback_gate = ggml_add_id(ctx, fallback_gate, as_gate_b, ids);
+        }
+    } else {
+        GGML_ASSERT(!as_gate_b);
+        GGML_ASSERT(as_up->ne[1] % 2 == 0);
+
+        struct ggml_tensor * result_gate_up = ggml_mul_mat_id(ctx, as_up, b, ids);
+        const int64_t n_ff = result_gate_up->ne[0]/2;
+
+        fallback_gate = ggml_view_4d(ctx, result_gate_up, n_ff, result_gate_up->ne[1], result_gate_up->ne[2], result_gate_up->ne[3],
+                result_gate_up->nb[1], result_gate_up->nb[2], result_gate_up->nb[3], 0);
+        fallback_up = ggml_view_4d(ctx, result_gate_up, n_ff, result_gate_up->ne[1], result_gate_up->ne[2], result_gate_up->ne[3],
+                result_gate_up->nb[1], result_gate_up->nb[2], result_gate_up->nb[3], n_ff*result_gate_up->nb[0]);
+
+        if (as_up_b) {
+            struct ggml_tensor * gate_b = ggml_view_2d(ctx, as_up_b, n_ff, as_up_b->ne[1], as_up_b->nb[1], 0);
+            struct ggml_tensor * up_b   = ggml_view_2d(ctx, as_up_b, n_ff, as_up_b->ne[1], as_up_b->nb[1], n_ff*as_up_b->nb[0]);
+            fallback_gate = ggml_add_id(ctx, fallback_gate, gate_b, ids);
+            fallback_up   = ggml_add_id(ctx, fallback_up,   up_b,   ids);
+        }
+
+        if (op != GGML_UNARY_OP_SWIGLU_OAI) {
+            fallback_gate = ggml_cont(ctx, fallback_gate);
+            fallback_up   = ggml_cont(ctx, fallback_up);
+        }
+    }
+
+    if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+        return ggml_swiglu_oai(ctx, fallback_gate, fallback_up, 1.702f, 7.0f);
+    }
+    return ggml_fused_mul_unary(ctx, fallback_gate, fallback_up, op);
+#endif
 
     if (!as_up_b && !as_gate_b) {
         return ggml_moe_up_gate(ctx, as_up, as_gate, b, ids, op);
@@ -7999,6 +8073,12 @@ struct ggml_tensor * ggml_fused_up_gate(
             struct ggml_tensor  * gate,
             struct ggml_tensor  * b,
             enum   ggml_unary_op  op) {
+#if !GGML_USE_IQK_MULMAT
+    struct ggml_tensor * fallback_up   = ggml_mul_mat(ctx, up,   b);
+    struct ggml_tensor * fallback_gate = ggml_mul_mat(ctx, gate, b);
+    return ggml_fused_mul_unary(ctx, fallback_gate, fallback_up, op);
+#endif
+
     if (!ggml_is_quantized(up->type) || up->type != gate->type || !ggml_are_same_shape(up, gate)) {
         struct ggml_tensor * result_up   = ggml_mul_mat(ctx, up,   b);
         struct ggml_tensor * result_gate = ggml_mul_mat(ctx, gate, b);
@@ -17001,6 +17081,10 @@ static int ggml_compute_forward_mul_mat(
         const struct ggml_cgraph * cgraph,
                  int node_n) {
 
+#if !GGML_USE_IQK_MULMAT
+    GGML_UNUSED(cgraph);
+#endif
+
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
@@ -17105,6 +17189,7 @@ static int ggml_compute_forward_mul_mat(
 
     }
 
+#if GGML_USE_IQK_MULMAT
     const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
 
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
@@ -17136,6 +17221,7 @@ static int ggml_compute_forward_mul_mat(
         }
         return node_n;
     }
+#endif
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
@@ -22796,12 +22882,14 @@ static void ggml_compute_forward_delta_net_f32(
         GGML_ASSERT(src6->ne[0] >= (n_tokens - 1)*state_step_stride);
     }
 
+#if GGML_USE_IQK_MULMAT
     if (iqk_fused_delta_net(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
                 src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
                 q_data, k_data, v_data, g_data, beta_data, state_in,
                 out_data, state_working, saved_steps, (int) state_step_stride, ith, nth)) {
         return;
     }
+#endif
 
     const int64_t total_heads = n_heads * n_seqs;
     const int64_t heads_per_thread = (total_heads + nth - 1) / nth;
@@ -24413,11 +24501,19 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
+#if GGML_USE_IQK_MULMAT
                 ggml_compute_forward_mul_mat_id_up_gate(params, tensor);
+#else
+                GGML_ABORT("GGML_OP_MOE_FUSED_UP_GATE requires GGML_IQK_MUL_MAT");
+#endif
             } break;
         case GGML_OP_FUSED_UP_GATE:
             {
+#if GGML_USE_IQK_MULMAT
                 ggml_compute_forward_mul_mat_up_gate(params, tensor);
+#else
+                GGML_ABORT("GGML_OP_FUSED_UP_GATE requires GGML_IQK_MUL_MAT");
+#endif
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -24499,6 +24595,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFT_MAX:
             {
+#if GGML_USE_IQK_MULMAT
                 if (fusion && i + 4 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE  &&
                     cgraph->nodes[i+2]->op == GGML_OP_ARGSORT  &&
@@ -24514,6 +24611,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
                 } else {
                     ggml_compute_forward_soft_max(params, tensor);
                 }
+#else
+                ggml_compute_forward_soft_max(params, tensor);
+#endif
             } break;
         case GGML_OP_SOFT_MAX_BACK:
             {
