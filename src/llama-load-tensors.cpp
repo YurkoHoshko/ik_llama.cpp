@@ -11,6 +11,7 @@
 #include <set>
 #include <map>
 #include <array>
+#include <cstdlib>
 #include <future>
 #include <regex>
 #include <unordered_set>
@@ -3895,6 +3896,13 @@ bool create_tensors_helper::buft_is_cuda(ggml_backend_buffer_type_t buft) const 
 
 bool create_tensors_helper::can_auto_merge_lfm2moe_up_gate_exps() const {
 #ifdef GGML_USE_CUDA
+    // Experimental: this changes the loaded tensor layout and is not bit-exact with
+    // the unmerged LFM2MoE graph, so keep it opt-in.
+    const char * env = std::getenv("LLAMA_LFM2MOE_AUTO_MERGE_UP_GATE");
+    if (!env || std::string(env) != "1") {
+        return false;
+    }
+
     return model.arch == LLM_ARCH_LFM2MOE && model.n_gpu_layers > (int) model.hparams.n_layer;
 #else
     return false;
