@@ -8,6 +8,8 @@ static __global__ void ssm_conv_single_seq_f32(
         const float * src1,
         const float * src2,
         float * dst_x,
+        float * dst_state,
+        float * dst_cache_state,
         [[maybe_unused]] float * saved,
         int nc,
         int nr,
@@ -61,6 +63,22 @@ static __global__ void ssm_conv_single_seq_f32(
             y += (nc - 1)*nr;
         }
     }
+
+    if (dst_state != nullptr && blockIdx.y == gridDim.y - 1) {
+        float * dst_row = dst_state + (size_t) row * nc;
+        for (int j = 0; j < nc; ++j) {
+            const int idx = n_t - 1 + j;
+            dst_row[j] = idx < nc - 1
+                ? state_row[(size_t) idx * src0_s0]
+                : src1[row + (size_t) (idx - (nc - 1)) * src1_s1];
+        }
+        if (dst_cache_state != nullptr) {
+            float * cache_row = dst_cache_state + (size_t) row * (nc - 1);
+            for (int j = 0; j < nc - 1; ++j) {
+                cache_row[j] = dst_row[j + 1];
+            }
+        }
+    }
 }
 
 template <int split_n_t, bool save_steps>
@@ -69,6 +87,8 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
         const float * src1,
         const float * src2,
         float * dst_x,
+        float * dst_state,
+        float * dst_cache_state,
         [[maybe_unused]] float * saved,
         int nr,
         int n_t,
@@ -123,31 +143,25 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
             y += 3*nr;
         }
     }
-}
 
-static __global__ void ssm_conv_single_seq_final_state_f32(
-        const float * src0,
-        const float * src1,
-        float * dst_state,
-        int nc,
-        int nr,
-        int n_t,
-        int src0_s0,
-        int src0_s1,
-        int src1_s1) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= nr) {
-        return;
-    }
+    if (dst_state != nullptr && blockIdx.y == gridDim.y - 1) {
+        float * dst_row = dst_state + (size_t) row * 4;
+        const int i0 = n_t - 1;
+        const int i1 = n_t;
+        const int i2 = n_t + 1;
+        const int i3 = n_t + 2;
 
-    const float * state_row = src0 + (size_t) row * src0_s1;
-    float * dst_row = dst_state + (size_t) row * nc;
+        dst_row[0] = i0 < 3 ? state_row[(size_t) i0 * src0_s0] : src1[row + (size_t) (i0 - 3) * src1_s1];
+        dst_row[1] = i1 < 3 ? state_row[(size_t) i1 * src0_s0] : src1[row + (size_t) (i1 - 3) * src1_s1];
+        dst_row[2] = i2 < 3 ? state_row[(size_t) i2 * src0_s0] : src1[row + (size_t) (i2 - 3) * src1_s1];
+        dst_row[3] = i3 < 3 ? state_row[(size_t) i3 * src0_s0] : src1[row + (size_t) (i3 - 3) * src1_s1];
 
-    for (int j = 0; j < nc; ++j) {
-        const int idx = n_t - 1 + j;
-        dst_row[j] = idx < nc - 1
-            ? state_row[(size_t) idx * src0_s0]
-            : src1[row + (size_t) (idx - (nc - 1)) * src1_s1];
+        if (dst_cache_state != nullptr) {
+            float * cache_row = dst_cache_state + (size_t) row * 3;
+            cache_row[0] = dst_row[1];
+            cache_row[1] = dst_row[2];
+            cache_row[2] = dst_row[3];
+        }
     }
 }
 
@@ -450,7 +464,7 @@ static __global__ void ssm_conv_f32_kernel_nc4(
     }
 }
 
-void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * state_cache_dst) {
     const ggml_tensor * src0 = dst->src[0]; // conv_state: [d_conv - 1, d_inner, n_kv]
     const ggml_tensor * src1 = dst->src[1]; // x: [d_inner, n_tokens]
     const ggml_tensor * src2 = dst->src[2]; // conv1d.weight: [d_conv, d_inner]
@@ -490,6 +504,18 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ASSERT(ggml_nelements(src4) >= (nc - 1)*nr*n_t);
     }
 
+    if (state_cache_dst) {
+        GGML_ASSERT(n_kv == 1);
+        GGML_ASSERT(src3->ne[0] == 1);
+        GGML_ASSERT(state_cache_dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(state_cache_dst->ne[0] == nc - 1);
+        GGML_ASSERT(state_cache_dst->ne[1] == nr);
+        GGML_ASSERT(state_cache_dst->ne[2] == 1);
+        GGML_ASSERT(state_cache_dst->ne[3] == 1);
+        GGML_ASSERT(state_cache_dst->nb[0] == sizeof(float));
+        GGML_ASSERT(state_cache_dst->nb[1] == (size_t) (nc - 1) * sizeof(float));
+    }
+
     float * dst_data = (float *) dst->data;
     float * dst_x = dst_data;
     float * dst_state = dst_data + (size_t) nr * n_t;
@@ -517,7 +543,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
-                        dst_x, (float *)src4->data,
+                        dst_x, dst_state, state_cache_dst ? (float *) state_cache_dst->data : nullptr, (float *)src4->data,
                         nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             } else {
@@ -525,7 +551,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
-                        dst_x, (float *)src4->data,
+                        dst_x, dst_state, state_cache_dst ? (float *) state_cache_dst->data : nullptr, (float *)src4->data,
                         nc, nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             }
@@ -535,7 +561,7 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
-                        dst_x, nullptr,
+                        dst_x, dst_state, state_cache_dst ? (float *) state_cache_dst->data : nullptr, nullptr,
                         nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             } else {
@@ -543,18 +569,11 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
-                        dst_x, nullptr,
+                        dst_x, dst_state, state_cache_dst ? (float *) state_cache_dst->data : nullptr, nullptr,
                         nc, nr, n_t,
                         src0_s0, src0_s1, src1_s1);
             }
         }
-
-        ssm_conv_single_seq_final_state_f32<<<row_grid, block_dims, 0, ctx.stream()>>>(
-            (const float *) src0->data,
-            (const float *) src1->data,
-            dst_state,
-            nc, nr, n_t,
-            src0_s0, src0_s1, src1_s1);
         return;
     }
 

@@ -57,6 +57,23 @@ static __global__ void k_sum_rows_div_f32(const float * __restrict__ x, float * 
     //}
 }
 
+static __global__ void k_sum_rows_clamp_div_f32(const float * __restrict__ x, float * __restrict__ dst, const int ncols, float clamp_min) {
+    const int row = blockIdx.x;
+    const int col = threadIdx.x;
+
+    float sum = 0.0f;
+    for (int i = col; i < ncols; i += blockDim.x) {
+        sum += x[row * ncols + i];
+    }
+
+    sum = warp_reduce_sum(sum);
+
+    const float norm = 1.0f / fmaxf(sum, clamp_min);
+    for (int i = col; i < ncols; i += blockDim.x) {
+        dst[row * ncols + i] = x[row * ncols + i] * norm;
+    }
+}
+
 void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream) {
     const dim3 block_dims(WARP_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
@@ -73,6 +90,12 @@ static void sum_rows_div_f32_cuda(const float * x, float * dst, const int ncols,
     const dim3 block_dims(WARP_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
     k_sum_rows_div_f32<<<block_nums, block_dims, 0, stream>>>(x, dst, ncols, s, b);
+}
+
+static void sum_rows_clamp_div_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, float clamp_min, cudaStream_t stream) {
+    const dim3 block_dims(WARP_SIZE, 1, 1);
+    const dim3 block_nums(nrows, 1, 1);
+    k_sum_rows_clamp_div_f32<<<block_nums, block_dims, 0, stream>>>(x, dst, ncols, clamp_min);
 }
 
 void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -126,4 +149,26 @@ void ggml_cuda_op_sum_rows_div(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t nrows = ggml_nrows(src0);
 
     sum_rows_div_f32_cuda(src0_d, dst_d, ncols, nrows, s, b, stream);
+}
+
+void ggml_cuda_op_sum_rows_clamp_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0  = dst->src[0];
+    const ggml_tensor * clamp = dst->src[1];
+
+    GGML_ASSERT(clamp->op == GGML_OP_CLAMP);
+    GGML_ASSERT(clamp->src[0]->op == GGML_OP_SUM_ROWS);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+
+    float clamp_min = 0.0f;
+    memcpy(&clamp_min, clamp->op_params, sizeof(float));
+
+    sum_rows_clamp_div_f32_cuda(
+            (const float *) src0->data,
+            (float *) dst->data,
+            src0->ne[0],
+            ggml_nrows(src0),
+            clamp_min,
+            ctx.stream());
 }

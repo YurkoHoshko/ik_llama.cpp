@@ -25,6 +25,12 @@ void quantize_row_q8_1_cuda(
     const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels, const int64_t kx0_padded,
     const ggml_type type_x, cudaStream_t stream);
 
+void quantize_mul_row_q8_1_cuda(
+    const float * x0, const float * x1, void * vy,
+    const int64_t kx0, const int64_t kx1, const int64_t kx0_padded,
+    const uint64_t nb01, const uint64_t nb11,
+    const ggml_type type_x, cudaStream_t stream);
+
 void quantize_mmq_q8_1_cuda(
     const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels, const int64_t kx0_padded,
     const ggml_type type_x, cudaStream_t stream);
