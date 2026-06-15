@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "ggml.h"
 
+#ifdef GGML_USE_CUDA
+#  include "ggml-cuda.h"
+#endif
 
 #include <set>
 #include <map>
@@ -33,8 +36,15 @@ struct create_tensors_helper : public create_tensors_helper_interface {
 
     bool merge_up_gate_exps(const LLM_TN & tn, int i, int bias);
 
+    ggml_backend_buffer_type_t buft_for_context(ggml_context * ctx) const;
+    ggml_backend_buffer_type_t buft_for_tensor(ggml_context * ctx, const std::string & name) const;
+    bool buft_is_cuda(ggml_backend_buffer_type_t buft) const;
+
+    bool can_auto_merge_lfm2moe_up_gate_exps() const;
+    bool auto_merge_lfm2moe_up_gate_exps(const LLM_TN & tn, int i) const;
+
     bool create_std_ffn_exps(int64_t n_embd, const LLM_TN & tn, int i, int flags = 0, int n_ff_exps_input = 0,
-            ggml_context * ffn_ctx = nullptr);
+            ggml_context * ffn_ctx = nullptr, bool prefer_merged_up_gate = false);
 
     bool create_tensors() override;
 
@@ -332,7 +342,7 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
 
     auto n_tensors = ml.n_tensors;
     if (ml.merge_qkv) n_tensors += n_layer;
-    if (ml.merge_up_gate_exps) n_tensors += n_layer;
+    if (ml.merge_up_gate_exps || can_auto_merge_lfm2moe_up_gate_exps()) n_tensors += n_layer;
     ctx_size = ggml_tensor_overhead()*(n_tensors + 1); // +1 for models where tok_embd is duplicated as output
     ctx_size += ggml_tensor_overhead()*n_layer*3;         // for moe merged tensors
 
@@ -1591,7 +1601,7 @@ bool create_tensors_helper::create_lfm2_tensors(const LLM_TN & tn, bool is_moe) 
             }
             layer.ffn_gate_inp    = create_tensor(ffn_ctx, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert});
             layer.ffn_exp_probs_b = create_tensor(ffn_ctx, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert});
-            use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, 0, n_ff_exp, ffn_ctx);
+            use_mmap_buffer &= !create_std_ffn_exps(n_embd, tn, i, 0, n_ff_exp, ffn_ctx, auto_merge_lfm2moe_up_gate_exps(tn, i));
         } else {
             const int64_t n_ff_l = hparams.n_ff(i);
             layer.ffn_gate = create_tensor(ffn_ctx, tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_l});
@@ -3845,8 +3855,66 @@ bool create_tensors_helper::merge_up_gate_exps(const LLM_TN & tn, int i, int bia
     return true;
 }
 
+ggml_backend_buffer_type_t create_tensors_helper::buft_for_context(ggml_context * ctx) const {
+    for (const auto & entry : ctx_map) {
+        if (entry.second == ctx) {
+            return entry.first;
+        }
+    }
+
+    return default_cpu_buft;
+}
+
+ggml_backend_buffer_type_t create_tensors_helper::buft_for_tensor(ggml_context * ctx, const std::string & name) const {
+    for (const auto & o : overrides) {
+        if (std::regex_search(name, o.first)) {
+            return o.second;
+        }
+    }
+
+    return buft_for_context(ctx);
+}
+
+bool create_tensors_helper::buft_is_cuda(ggml_backend_buffer_type_t buft) const {
+#ifdef GGML_USE_CUDA
+    for (int id = 0; id < ggml_backend_cuda_get_device_count(); ++id) {
+        if (buft == ggml_backend_cuda_buffer_type(id)) {
+            return true;
+        }
+    }
+
+    if (!model.splits.empty() && buft == ggml_backend_cuda_split_buffer_type(model.splits.data())) {
+        return true;
+    }
+#else
+    GGML_UNUSED(buft);
+#endif
+
+    return false;
+}
+
+bool create_tensors_helper::can_auto_merge_lfm2moe_up_gate_exps() const {
+#ifdef GGML_USE_CUDA
+    return model.arch == LLM_ARCH_LFM2MOE && model.n_gpu_layers > (int) model.hparams.n_layer;
+#else
+    return false;
+#endif
+}
+
+bool create_tensors_helper::auto_merge_lfm2moe_up_gate_exps(const LLM_TN & tn, int i) const {
+    if (!can_auto_merge_lfm2moe_up_gate_exps()) {
+        return false;
+    }
+
+    ggml_context * ctx_split = ctx_for_layer_split(i);
+    const auto u_buft = buft_for_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i));
+    const auto g_buft = buft_for_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i));
+
+    return u_buft == g_buft && buft_is_cuda(u_buft);
+}
+
 bool create_tensors_helper::create_std_ffn_exps(int64_t n_embd, const LLM_TN & tn, int i, int flags, int n_ff_exps_input,
-        ggml_context * ffn_ctx) {
+        ggml_context * ffn_ctx, bool prefer_merged_up_gate) {
     const int64_t n_expert      = model.hparams.n_expert;
     const int64_t n_expert_used = model.hparams.n_expert_used;
     const int64_t n_ff     = model.hparams.n_ff();
@@ -3864,7 +3932,7 @@ bool create_tensors_helper::create_std_ffn_exps(int64_t n_embd, const LLM_TN & t
     if (ug_meta) {
         layer.ffn_up_gate_exps = create_tensor(ffn_ctx, ug_name, {  n_embd, 2*n_ff_exp, n_expert}, flags);
     } else {
-        merged = flags == 0 && ml.merge_up_gate_exps && merge_up_gate_exps(tn, i, 0);
+        merged = flags == 0 && (ml.merge_up_gate_exps || prefer_merged_up_gate) && merge_up_gate_exps(tn, i, 0);
         if (!merged) {
             layer.ffn_up_exps   = create_tensor(ffn_ctx, tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
             layer.ffn_gate_exps = create_tensor(ffn_ctx, tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
