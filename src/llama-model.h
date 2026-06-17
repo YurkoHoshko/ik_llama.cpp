@@ -108,6 +108,7 @@ enum e_model {
     MODEL_12B_A2_5B,
     MODEL_16B_A1B,
     MODEL_21B_A3B, // Ernie MoE small
+    MODEL_24B_A2B,
     MODEL_30B_A3B,
     MODEL_33B_A3B,
     MODEL_35B_A3B,
@@ -136,6 +137,12 @@ struct llama_layer_nextn {
     struct ggml_tensor * hnorm            = nullptr;
     struct ggml_tensor * shared_head_head = nullptr;
     struct ggml_tensor * shared_head_norm = nullptr;
+};
+
+struct llama_layer_shortconv {
+    struct ggml_tensor * in_proj  = nullptr;
+    struct ggml_tensor * conv     = nullptr;
+    struct ggml_tensor * out_proj = nullptr;
 };
 
 // TODO: separate into "llama_layer_enc" and "llama_layer_dec"
@@ -245,6 +252,8 @@ struct llama_layer {
     llama_split_tensor split_ssm_alpha;
     llama_split_tensor split_ssm_norm;
     llama_split_tensor split_ssm_out;
+
+    struct llama_layer_shortconv shortconv;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b = nullptr;
@@ -508,7 +517,8 @@ struct llama_model {
     size_t max_nodes(int n_tokens) const {
         auto n_tensors = tensors_by_name.size();
         if (split_mode == LLAMA_SPLIT_MODE_GRAPH && !devices.empty()) n_tensors *= devices.size();
-        if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35) {
+        if (arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE ||
+                arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35) {
             return std::max<size_t>(n_tokens * 40, 32u * n_tensors);
         }
         //return std::max<size_t>(1024, 8*n_tensors);
