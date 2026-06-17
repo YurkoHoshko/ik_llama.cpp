@@ -690,6 +690,9 @@ class Model:
         if chkhsh == "f4f37b6c8eb9ea29b3eac6bb8c8487c5ab7885f8d8022e67edc1c68ce8403e95":
             # ref: https://huggingface.co/MiniMaxAI/MiniMax-M2
             res = "minimax-m2"
+        if chkhsh == "169bf0296a13c4d9b7672313f749eb36501d931022de052aad6e36f2bf34dd51":
+            # ref: https://huggingface.co/LiquidAI/LFM2-Tokenizer
+            res = "lfm2"
         if chkhsh == "9dcf830ee9990cdbf78cc523a5f7bd9ad8f3f9890c2d3581d2785ad10f07049d":
             # ref: https://huggingface.co/JetBrains/Mellum2-12B-A2.5B-Base
             res = "mellum2"
@@ -1709,6 +1712,141 @@ class LlamaModel(Model):
 
         if self._experts is not None:
             # flatten `list[dict[str, Tensor]]` into `list[str]`
+            experts = [k for d in self._experts for k in d.keys()]
+            if len(experts) > 0:
+                raise ValueError(f"Unprocessed experts: {experts}")
+
+
+@Model.register("Lfm2ForCausalLM", "LFM2ForCausalLM")
+class LFM2Model(Model):
+    model_arch = gguf.MODEL_ARCH.LFM2
+
+    def set_vocab(self):
+        self._set_vocab_gpt2()
+
+    def _feed_forward_length(self) -> int:
+        if (intermediate_size := self.hparams.get("intermediate_size")) is not None:
+            return intermediate_size
+
+        ff_dim = self.hparams["block_ff_dim"]
+        if self.hparams.get("block_auto_adjust_ff_dim", False):
+            ff_dim = int(2 * ff_dim / 3)
+            if (ffn_dim_multiplier := self.hparams.get("block_ffn_dim_multiplier")) is not None:
+                ff_dim = int(ffn_dim_multiplier * ff_dim)
+            multiple_of = self.hparams["block_multiple_of"]
+            ff_dim = multiple_of * ((ff_dim + multiple_of - 1) // multiple_of)
+
+        return ff_dim
+
+    def _rope_theta(self) -> float | None:
+        rope_parameters = self.hparams.get("rope_parameters") or {}
+        return self.hparams.get("rope_theta", rope_parameters.get("rope_theta"))
+
+    def _attention_layer_types(self) -> list[str]:
+        layer_types = self.hparams["layer_types"]
+        if len(layer_types) != self.block_count:
+            raise ValueError(f"Expected {self.block_count} LFM2 layer types, got {len(layer_types)}")
+        return layer_types
+
+    def _kv_head_counts(self) -> list[int]:
+        n_head_kv = self.hparams.get("num_key_value_heads", self.hparams["num_attention_heads"])
+        return [
+            n_head_kv if layer_type == "full_attention" else 0
+            for layer_type in self._attention_layer_types()
+        ]
+
+    def set_gguf_parameters(self):
+        hparams = self.hparams
+        n_head = hparams.get("num_attention_heads", hparams.get("num_heads"))
+        if n_head is None:
+            raise ValueError("LFM2 config is missing num_attention_heads")
+
+        head_dim = hparams.get("head_dim", hparams["hidden_size"] // n_head)
+
+        self.gguf_writer.add_block_count(self.block_count)
+        self.gguf_writer.add_context_length(hparams["max_position_embeddings"])
+        self.gguf_writer.add_embedding_length(hparams["hidden_size"])
+        self.gguf_writer.add_feed_forward_length(self._feed_forward_length())
+        self.gguf_writer.add_head_count(n_head)
+        self.gguf_writer.add_head_count_kv(self._kv_head_counts())
+        self.gguf_writer.add_key_length(head_dim)
+        self.gguf_writer.add_value_length(head_dim)
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+
+        if (rope_theta := self._rope_theta()) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
+
+        self.gguf_writer.add_layer_norm_rms_eps(hparams["norm_eps"])
+        self.gguf_writer.add_vocab_size(hparams["vocab_size"])
+        self.gguf_writer.add_shortconv_l_cache(hparams["conv_L_cache"])
+        self.gguf_writer.add_file_type(self.ftype)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if "vision_tower" in name or "multi_modal_projector" in name or name.startswith("audio_"):
+            return []
+
+        name = name.replace("language_model.", "")
+        name = name.replace("lfm.", "model.")
+
+        if "conv.conv" in name:
+            data_torch = data_torch.squeeze(1)
+
+        return super().modify_tensors(data_torch, name, bid)
+
+
+@Model.register("Lfm2MoeForCausalLM")
+class LFM2MoeModel(LFM2Model):
+    model_arch = gguf.MODEL_ARCH.LFM2MOE
+
+    _experts: list[dict[str, Tensor]] | None = None
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        hparams = self.hparams
+        self.gguf_writer.add_expert_feed_forward_length(hparams["moe_intermediate_size"])
+        self.gguf_writer.add_leading_dense_block_count(hparams["num_dense_layers"])
+        self.gguf_writer.add_expert_count(hparams["num_experts"])
+        self.gguf_writer.add_expert_used_count(hparams["num_experts_per_tok"])
+        self.gguf_writer.add_expert_weights_scale(float(hparams.get("routed_scaling_factor", 1.0)))
+        self.gguf_writer.add_expert_weights_norm(bool(hparams.get("norm_topk_prob", False)))
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".expert_bias"):
+            name = name + ".bias"
+
+        if ".feed_forward.experts." not in name:
+            return super().modify_tensors(data_torch, name, bid)
+
+        assert bid is not None
+        n_experts = self.hparams["num_experts"]
+        expert_weights = ("w1", "w2", "w3")
+
+        if self._experts is None:
+            self._experts = [{} for _ in range(self.block_count)]
+
+        self._experts[bid][name] = data_torch
+        if len(self._experts[bid]) < n_experts * len(expert_weights):
+            return []
+
+        tensors: list[tuple[str, Tensor]] = []
+        for w_name in expert_weights:
+            datas: list[Tensor] = []
+            for xid in range(n_experts):
+                ename = f"model.layers.{bid}.feed_forward.experts.{xid}.{w_name}.weight"
+                datas.append(self._experts[bid][ename])
+                del self._experts[bid][ename]
+
+            merged_name = f"layers.{bid}.feed_forward.experts.{w_name}.weight"
+            tensors.extend(super().modify_tensors(torch.stack(datas, dim=0), merged_name, bid))
+
+        return tensors
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+
+        if self._experts is not None:
             experts = [k for d in self._experts for k in d.keys()]
             if len(experts) > 0:
                 raise ValueError(f"Unprocessed experts: {experts}")
