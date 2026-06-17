@@ -92,7 +92,7 @@ ggml_cgraph * llm_build_context::build_lfm2() {
             cb(conv_state, "shortconv_state_reset", il);
         }
 
-        ggml_tensor * conv_raw = ggml_ssm_conv(ctx0, conv_state, bx, layer.shortconv.conv, lctx.inp_s_seq_qnext, nullptr);
+        ggml_tensor * conv_raw = ggml_ssm_conv_ext(ctx0, conv_state, bx, layer.shortconv.conv, lctx.inp_s_seq_qnext, nullptr, c);
         cb(conv_raw, "shortconv_conv_raw", il);
 
         ggml_tensor * new_state = ggml_view_2d(ctx0, conv_raw,
@@ -105,7 +105,7 @@ ggml_cgraph * llm_build_context::build_lfm2() {
                 n_embd*ggml_element_size(conv_raw), 0);
         cb(conv_out, "shortconv_conv", il);
 
-        ggml_tensor * y = ggml_mul(ctx0, c, conv_out);
+        ggml_tensor * y = conv_out;
         cb(y, "shortconv_gated", il);
 
         cur = llm_build_lora_mm(lctx, ctx0, layer.shortconv.out_proj, y);
