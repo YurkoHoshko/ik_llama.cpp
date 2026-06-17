@@ -20,10 +20,6 @@ ggml_cgraph * llm_build_context::build_lfm2() {
     ggml_tensor * KQ_mask     = build_inp_KQ_mask();
     ggml_tensor * KQ_mask_swa = hparams.n_swa > 0 ? build_inp_KQ_mask_swa() : nullptr;
 
-    lctx.inp_s_seq_qnext = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
-    cb(lctx.inp_s_seq_qnext, "inp_s_seq_qnext", -1);
-    ggml_set_input(lctx.inp_s_seq_qnext);
-
     std::vector<llama_seq_id> token_seq_ids(batch.n_tokens, 0);
     const bool has_explicit_seq_info = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
     for (int i = 0; i < batch.n_tokens; ++i) {
@@ -49,6 +45,10 @@ ggml_cgraph * llm_build_context::build_lfm2() {
             }
         }
     }
+
+    lctx.inp_s_seq_qnext = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
+    cb(lctx.inp_s_seq_qnext, "inp_s_seq_qnext", -1);
+    ggml_set_input(lctx.inp_s_seq_qnext);
 
     const uint32_t qnext_state_slots = llama_kv_qnext_state_slots(kv_self);
     GGML_ASSERT(qnext_state_slots > 0);
@@ -83,28 +83,29 @@ ggml_cgraph * llm_build_context::build_lfm2() {
         ggml_tensor * state_slot = ggml_view_2d(ctx0, kv_self.s_l[il],
                 conv_state_cols*n_embd, 1, kv_self.s_l[il]->nb[1],
                 (size_t) state_seq_id * kv_self.s_l[il]->nb[1]);
+        ggml_tensor * state_slot_2d = ggml_view_2d(ctx0, kv_self.s_l[il],
+                conv_state_cols, n_embd, conv_state_cols*ggml_element_size(kv_self.s_l[il]),
+                (size_t) state_seq_id * kv_self.s_l[il]->nb[1]);
         ggml_tensor * conv_state = ggml_reshape_3d(ctx0, state_slot, conv_state_cols, n_embd, 1);
         if (reset_state) {
             conv_state = ggml_scale(ctx0, conv_state, 0.0f);
             cb(conv_state, "shortconv_state_reset", il);
         }
 
-        ggml_tensor * conv_raw = ggml_ssm_conv(ctx0, conv_state, bx, layer.shortconv.conv, lctx.inp_s_seq_qnext, nullptr);
+        ggml_tensor * conv_raw = ggml_ssm_conv_ext(ctx0, conv_state, bx, layer.shortconv.conv, lctx.inp_s_seq_qnext, nullptr, c);
         cb(conv_raw, "shortconv_conv_raw", il);
 
         ggml_tensor * new_state = ggml_view_2d(ctx0, conv_raw,
                 conv_state_cols, n_embd,
                 conv_kernel*ggml_element_size(conv_raw),
                 (n_embd*cur->ne[1] + 1)*ggml_element_size(conv_raw));
-        new_state = ggml_cont(ctx0, new_state);
-        new_state = ggml_reshape_2d(ctx0, new_state, conv_state_cols*n_embd, 1);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_slot));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_slot_2d));
 
         ggml_tensor * conv_out = ggml_view_2d(ctx0, conv_raw, n_embd, cur->ne[1],
                 n_embd*ggml_element_size(conv_raw), 0);
         cb(conv_out, "shortconv_conv", il);
 
-        ggml_tensor * y = ggml_mul(ctx0, c, conv_out);
+        ggml_tensor * y = conv_out;
         cb(y, "shortconv_gated", il);
 
         cur = llm_build_lora_mm(lctx, ctx0, layer.shortconv.out_proj, y);

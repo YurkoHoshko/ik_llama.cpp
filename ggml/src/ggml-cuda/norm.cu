@@ -186,6 +186,76 @@ static __global__ void rms_norm_f32(const float * x, float * dst, const int ncol
 }
 
 template <int block_size>
+static __global__ void rms_norm_mul_f32(const float * x, const float * y, float * dst, const int ncols, const float eps) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    float tmp = 0.0f;
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[row*ncols + col];
+        tmp += xi * xi;
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / WARP_SIZE;
+        int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size/WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float normalized = scale * x[row*ncols + col];
+        dst[row*ncols + col] = normalized * y[col];
+    }
+}
+
+template <int block_size>
+static __global__ void add_rms_norm_mul_f32(
+        const float * x0, const float * x1, const float * y, float * dst, const int ncols, const float eps) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    const int tid = threadIdx.x;
+
+    float tmp = 0.0f;
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x0[row*ncols + col] + x1[row*ncols + col];
+        tmp += xi * xi;
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / WARP_SIZE;
+        int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size/WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float added = x0[row*ncols + col] + x1[row*ncols + col];
+        const float normalized = scale * added;
+        dst[row*ncols + col] = normalized * y[col];
+    }
+}
+
+template <int block_size>
 static __global__ void l2_norm_f32(const float * x, float * dst, const int ncols, const float eps) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
@@ -450,6 +520,30 @@ static void rms_norm_f32_cuda(const float * x, float * dst, const int ncols, con
     }
 }
 
+static void rms_norm_mul_f32_cuda(const float * x, const float * y, float * dst, const int ncols, const int nrows, const float eps, cudaStream_t stream) {
+    constexpr int kBlockSize = 256;
+    if (ncols < 1024) {
+        const dim3 block_dims(kBlockSize, 1, 1);
+        rms_norm_mul_f32<kBlockSize><<<nrows, block_dims, 0, stream>>>(x, y, dst, ncols, eps);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        rms_norm_mul_f32<1024><<<nrows, block_dims, 0, stream>>>(x, y, dst, ncols, eps);
+    }
+}
+
+static void add_rms_norm_mul_f32_cuda(
+        const float * x0, const float * x1, const float * y, float * dst,
+        const int ncols, const int nrows, const float eps, cudaStream_t stream) {
+    constexpr int kBlockSize = 256;
+    if (ncols < 1024) {
+        const dim3 block_dims(kBlockSize, 1, 1);
+        add_rms_norm_mul_f32<kBlockSize><<<nrows, block_dims, 0, stream>>>(x0, x1, y, dst, ncols, eps);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        add_rms_norm_mul_f32<1024><<<nrows, block_dims, 0, stream>>>(x0, x1, y, dst, ncols, eps);
+    }
+}
+
 static void rms_norm_f32_nc_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
@@ -626,6 +720,54 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         auto s03 = src0->nb[3] / ts0;
         rms_norm_f32_nc_cuda(src0_d, dst_d, ne00, src0->ne[1], src0->ne[2], src0->ne[3], s01, s02, s03, eps, stream);
     }
+}
+
+void ggml_cuda_op_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul, ggml_tensor * weight) {
+    const ggml_tensor * src0 = rms->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(rms->type  == GGML_TYPE_F32);
+    GGML_ASSERT(mul->type  == GGML_TYPE_F32);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(mul));
+    GGML_ASSERT(ggml_are_same_shape(rms, mul));
+    GGML_ASSERT(weight->ne[0] == rms->ne[0]);
+    GGML_ASSERT(ggml_nrows(weight) == 1);
+
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    rms_norm_mul_f32_cuda((const float *) src0->data, (const float *) weight->data, (float *) mul->data,
+            src0->ne[0], ggml_nrows(src0), eps, ctx.stream());
+}
+
+void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms, ggml_tensor * mul, ggml_tensor * weight) {
+    const ggml_tensor * src0 = add->src[0];
+    const ggml_tensor * src1 = add->src[1];
+    GGML_ASSERT(rms->src[0] == add);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(add->type  == GGML_TYPE_F32);
+    GGML_ASSERT(rms->type  == GGML_TYPE_F32);
+    GGML_ASSERT(mul->type  == GGML_TYPE_F32);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(src1));
+    GGML_ASSERT(ggml_is_contiguous(add));
+    GGML_ASSERT(ggml_is_contiguous(mul));
+    GGML_ASSERT(ggml_are_same_shape(src0, add));
+    GGML_ASSERT(ggml_are_same_shape(src1, add));
+    GGML_ASSERT(ggml_are_same_shape(rms, add));
+    GGML_ASSERT(ggml_are_same_shape(mul, rms));
+    GGML_ASSERT(weight->ne[0] == rms->ne[0]);
+    GGML_ASSERT(ggml_nrows(weight) == 1);
+
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    add_rms_norm_mul_f32_cuda((const float *) src0->data, (const float *) src1->data,
+            (const float *) weight->data, (float *) mul->data,
+            add->ne[0], ggml_nrows(add), eps, ctx.stream());
 }
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

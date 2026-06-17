@@ -10538,6 +10538,17 @@ struct ggml_tensor * ggml_ssm_conv(
         struct ggml_tensor  * c,
         struct ggml_tensor  * sq,
         struct ggml_tensor  * saved_steps) {
+    return ggml_ssm_conv_ext(ctx, s, x, c, sq, saved_steps, NULL);
+}
+
+struct ggml_tensor * ggml_ssm_conv_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * sq,
+        struct ggml_tensor  * saved_steps,
+        struct ggml_tensor  * gate) {
     GGML_ASSERT(ggml_is_3d(s));
     GGML_ASSERT(ggml_is_matrix(x));
     GGML_ASSERT(ggml_is_matrix(c));
@@ -10554,6 +10565,12 @@ struct ggml_tensor * ggml_ssm_conv(
     GGML_ASSERT( x->ne[0] == d_inner);
     GGML_ASSERT(sq->ne[0] == n_kv);
     GGML_ASSERT(sq->ne[1] == n_tokens);
+    if (gate) {
+        GGML_ASSERT(ggml_is_matrix(gate));
+        GGML_ASSERT(gate->type == GGML_TYPE_F32);
+        GGML_ASSERT(gate->ne[0] == d_inner);
+        GGML_ASSERT(gate->ne[1] == n_tokens);
+    }
 
     if (saved_steps) {
         GGML_ASSERT(n_kv == 1);
@@ -10578,6 +10595,7 @@ struct ggml_tensor * ggml_ssm_conv(
     result->src[2] = c;
     result->src[3] = sq;
     result->src[4] = saved_steps;
+    result->src[5] = gate;
 
     return result;
 }
@@ -22500,6 +22518,7 @@ static int ggml_compute_forward_ssm_conv_f32(
     const struct ggml_tensor * src2 = dst->src[2]; // conv1d.weight
     const struct ggml_tensor * src3 = dst->src[3]; // state_seq
     const struct ggml_tensor * src4 = dst->src[4]; // state_seq
+    const struct ggml_tensor * src5 = dst->src[5]; // optional output gate
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -22514,6 +22533,12 @@ static int ggml_compute_forward_ssm_conv_f32(
         GGML_ASSERT(src4->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_nelements(src4) >= (nc - 1)*nr*n_t);
     }
+    if (src5) {
+        GGML_ASSERT(src5->type == GGML_TYPE_F32);
+        GGML_ASSERT(src5->ne[0] == nr);
+        GGML_ASSERT(src5->ne[1] == n_t);
+        GGML_ASSERT(src5->nb[0] == sizeof(float));
+    }
     GGML_ASSERT((nr*n_t) + (nc*nr*n_kv) == ggml_nelements(dst));
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
@@ -22523,7 +22548,7 @@ static int ggml_compute_forward_ssm_conv_f32(
     // for use with the destination state offset between sequences
     GGML_ASSERT(src2->nb[2] == src2->ne[1]*src2->ne[0]*sizeof(float));
 
-    if (n_kv == 1 && nc == 4 && !src4) { // TODO: implement per token state saving in iqk_ssm_conv4
+    if (n_kv == 1 && nc == 4 && !src4 && !src5) { // TODO: implement per token state saving in iqk_ssm_conv4
         float * dst_silu = NULL;
         if (node < cgraph->n_nodes + 2 &&
             cgraph->nodes[node+1]->op == GGML_OP_VIEW && cgraph->nodes[node+1]->src[0] == dst &&
@@ -22577,6 +22602,7 @@ static int ggml_compute_forward_ssm_conv_f32(
         float *   s0; // {d_conv - 1, d_inner, n_kv}
         float *   x0 = (float *)   ((char *) src1->data + ir0*(src1->nb[0]) + i2*(src1->nb[1])); // {d_inner, n_tokens}
         float *   c  = (float *)   ((char *) src2->data + ir0*(src2->nb[1])); // {d_conv, d_inner}
+        float *   g  = src5 ? (float *) ((char *) src5->data + ir0*(src5->nb[0]) + i2*(src5->nb[1])) : NULL; // {d_inner, n_tokens}
         int ne0s0;
 
         GGML_ASSERT(0 <= sq[0] && sq[0] < n_kv);
@@ -22629,7 +22655,7 @@ static int ggml_compute_forward_ssm_conv_f32(
                 int i = i0 + i1*nc;
                 sumf += s[i] * c[i];
             }
-            x[i1] = sumf;
+            x[i1] = g ? sumf*g[i1] : sumf;
         }
     }
     return node;

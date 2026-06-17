@@ -314,6 +314,83 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
     CUDA_CHECK(cudaGetLastError());
 }
 
+static void ggml_cuda_mul_mat_q_id_prepared(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids_tensor,
+        ggml_tensor * dst, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds, char * src1_quantized_data) {
+    GGML_ASSERT(       src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(       dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT( ids_tensor->type == GGML_TYPE_I32);
+
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    cudaStream_t stream = ctx.stream();
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+
+    const size_t ts_src1 = ggml_type_size(src1->type);
+    const size_t ts_dst  = ggml_type_size(dst->type);
+
+    GGML_ASSERT(nb10 == ts_src1);
+    GGML_ASSERT(nb0  == ts_dst);
+    GGML_ASSERT(ids_tensor->nb[0] == ggml_type_size(ids_tensor->type));
+
+    const char  * src0_d = (const char  *) src0->data;
+    const float * src1_d = (const float *) src1->data;
+    float       *  dst_d = (float       *)  dst->data;
+
+    const int64_t n_expert_used = ids_tensor->ne[0];
+    const int64_t ne_get_rows = ne12 * n_expert_used;
+    GGML_ASSERT(ne1 == n_expert_used);
+
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const int64_t s01 = src0->nb[1];
+    const int64_t s1  =  dst->nb[1] / ts_dst;
+    const int64_t s02 = src0->nb[2];
+    const int64_t s2  =  dst->nb[2] / ts_dst;
+    const int64_t s03 = src0->nb[3];
+    const int64_t s3  =  dst->nb[3] / ts_dst;
+
+    const bool use_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
+                            || GGML_CUDA_CC_IS_CDNA(cc);
+
+    const int64_t ne11_flat = ne12*n_expert_used;
+    const int64_t ne12_flat = 1;
+    const int64_t ne13_flat = 1;
+
+    const size_t nbytes_src1_q8_1 = ne11_flat*ne10_padded * sizeof(block_q8_1)/QK8_1 +
+        get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
+
+    char * src1_q8_1;
+
+    if (src1_quantized_data) {
+        src1_q8_1 = src1_quantized_data;
+    } else {
+        src1_q8_1_local.alloc(nbytes_src1_q8_1);
+        src1_q8_1 = src1_q8_1_local.get();
+
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+        quantize_mmq_q8_1_cuda_id(src1_d, ids_src1, src1_q8_1, src0->type,
+            ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const int64_t s12 = ne11*ne10_padded * sizeof(block_q8_1)/(QK8_1*sizeof(int));
+    const int64_t s13 = ne12*s12;
+
+    // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+    const mmq_args_id args = {
+        src0_d, src0->type, (const int *) src1_q8_1, ids_dst, expert_bounds, dst_d,
+        ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
+        ne02, ne02, s02, s12, s2,
+        ne03, ne13, s03, s13, s3,
+        use_stream_k, ne12};
+
+    ggml_cuda_mul_mat_q_switch_type_id(ctx, args, stream);
+}
+
 void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids_tensor, ggml_tensor * dst, char * ids_data, char * src1_quantized_data) {
     GGML_ASSERT(       src1->type == GGML_TYPE_F32);
@@ -452,48 +529,13 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const int64_t ne11_flat = ne12*n_expert_used;
-    const int64_t ne12_flat = 1;
-    const int64_t ne13_flat = 1;
+    ggml_cuda_mul_mat_q_id_prepared(ctx, src0, src1, ids_tensor, dst, ids_src1, ids_dst, expert_bounds, src1_quantized_data);
+}
 
-    const size_t nbytes_src1_q8_1 = ne11_flat*ne10_padded * sizeof(block_q8_1)/QK8_1 +
-        get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
-
-    ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
-
-    char * src1_q8_1;
-
-    if (src1_quantized_data) {
-        src1_q8_1 = src1_quantized_data;
-    } else {
-
-        src1_q8_1_local.alloc(nbytes_src1_q8_1);
-        src1_q8_1 = src1_q8_1_local.get();
-
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_mmq_q8_1_cuda_id(src1_d, ids_src1, src1_q8_1, src0->type,
-            ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    const int64_t s12 = ne11*ne10_padded * sizeof(block_q8_1)/(QK8_1*sizeof(int));
-    const int64_t s13 = ne12*s12;
-
-    // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
-    const mmq_args_id args = {
-        src0_d, src0->type, (const int *) src1_q8_1, ids_dst, expert_bounds, dst_d,
-        ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
-        ne02, ne02, s02, s12, s2,
-        ne03, ne13, s03, s13, s3,
-        use_stream_k, ne12};
-
-    //printf("ne00 = %ld, ne01 = %ld, ne_get_rows = %ld, s01 = %ld, s1 = %ld\n", ne00, ne01, ne_get_rows, s01, s1);
-    //printf("ne02 = %ld, s02 = %ld, s12 = %ld, s2 = %ld\n", ne02, s02, s12, s2);
-    //printf("ne03 = %ld, s03 = %ld, s13 = %ld, s3 = %ld\n", ne03, s03, s13, s3);
-
-    ggml_cuda_mul_mat_q_switch_type_id(ctx, args, stream);
+void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids_tensor, ggml_tensor * dst, int32_t * ids_src1, int32_t * ids_dst,
+        int32_t * expert_bounds, char * src1_quantized_data) {
+    ggml_cuda_mul_mat_q_id_prepared(ctx, src0, src1, ids_tensor, dst, ids_src1, ids_dst, expert_bounds, src1_quantized_data);
 }
 
 bool ggml_cuda_can_use_mmq_id(enum ggml_type type, int cc, int64_t ne11) {
