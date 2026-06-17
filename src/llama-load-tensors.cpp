@@ -3896,10 +3896,11 @@ bool create_tensors_helper::buft_is_cuda(ggml_backend_buffer_type_t buft) const 
 
 bool create_tensors_helper::can_auto_merge_lfm2moe_up_gate_exps() const {
 #ifdef GGML_USE_CUDA
-    // Experimental: this changes the loaded tensor layout and is not bit-exact with
-    // the unmerged LFM2MoE graph, so keep it opt-in.
+    // This only changes the resident CUDA layout: the original up/gate tensor
+    // names are views into a packed gate/up tensor, which lets the fused MoE
+    // path use one doubled-row expert matmul without duplicating model storage.
     const char * env = std::getenv("LLAMA_LFM2MOE_AUTO_MERGE_UP_GATE");
-    if (!env || std::string(env) != "1") {
+    if (env && std::string(env) == "0") {
         return false;
     }
 
