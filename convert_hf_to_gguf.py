@@ -88,7 +88,7 @@ class Model:
         self.is_safetensors = len(self.part_names) > 0
         if not self.is_safetensors:
             self.part_names = Model.get_model_part_names(self.dir_model, "pytorch_model", ".bin")
-        self.hparams = Model.load_hparams(self.dir_model)
+        self.hparams = self.translate_hparams(Model.load_hparams(self.dir_model))
         self.block_count = self.find_hparam(["n_layers", "num_hidden_layers", "n_layer", "num_layers"])
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
         self.tensor_names = None
@@ -118,6 +118,9 @@ class Model:
         # would require using decorated functions instead of simply defining the property
         if "model_arch" not in cls.__dict__:
             raise TypeError(f"Missing property 'model_arch' for {cls.__name__!r}")
+
+    def translate_hparams(self, hparams: dict[str, Any]) -> dict[str, Any]:
+        return hparams
 
     def find_hparam(self, keys: Iterable[str], optional: bool = False) -> Any:
         key = next((k for k in keys if k in self.hparams), None)
@@ -690,6 +693,9 @@ class Model:
         if chkhsh == "f4f37b6c8eb9ea29b3eac6bb8c8487c5ab7885f8d8022e67edc1c68ce8403e95":
             # ref: https://huggingface.co/MiniMaxAI/MiniMax-M2
             res = "minimax-m2"
+        if chkhsh == "169bf0296a13c4d9b7672313f749eb36501d931022de052aad6e36f2bf34dd51":
+            # ref: https://huggingface.co/LiquidAI/LFM2-Tokenizer
+            res = "lfm2"
         if chkhsh == "9dcf830ee9990cdbf78cc523a5f7bd9ad8f3f9890c2d3581d2785ad10f07049d":
             # ref: https://huggingface.co/JetBrains/Mellum2-12B-A2.5B-Base
             res = "mellum2"
@@ -1712,6 +1718,305 @@ class LlamaModel(Model):
             experts = [k for d in self._experts for k in d.keys()]
             if len(experts) > 0:
                 raise ValueError(f"Unprocessed experts: {experts}")
+
+
+@Model.register("Lfm2ForCausalLM", "LFM2ForCausalLM")
+class LFM2Model(Model):
+    model_arch = gguf.MODEL_ARCH.LFM2
+
+    def set_vocab(self):
+        self._set_vocab_gpt2()
+
+    def _feed_forward_length(self) -> int:
+        if (intermediate_size := self.hparams.get("intermediate_size")) is not None:
+            return intermediate_size
+
+        ff_dim = self.hparams["block_ff_dim"]
+        if self.hparams.get("block_auto_adjust_ff_dim", False):
+            ff_dim = int(2 * ff_dim / 3)
+            if (ffn_dim_multiplier := self.hparams.get("block_ffn_dim_multiplier")) is not None:
+                ff_dim = int(ffn_dim_multiplier * ff_dim)
+            multiple_of = self.hparams["block_multiple_of"]
+            ff_dim = multiple_of * ((ff_dim + multiple_of - 1) // multiple_of)
+
+        return ff_dim
+
+    def _rope_theta(self) -> float | None:
+        rope_parameters = self.hparams.get("rope_parameters") or {}
+        return self.hparams.get("rope_theta", rope_parameters.get("rope_theta"))
+
+    def _attention_layer_types(self) -> list[str]:
+        layer_types = self.hparams["layer_types"]
+        if len(layer_types) != self.block_count:
+            raise ValueError(f"Expected {self.block_count} LFM2 layer types, got {len(layer_types)}")
+        return layer_types
+
+    def _kv_head_counts(self) -> list[int]:
+        n_head_kv = self.hparams.get("num_key_value_heads", self.hparams["num_attention_heads"])
+        return [
+            n_head_kv if layer_type == "full_attention" else 0
+            for layer_type in self._attention_layer_types()
+        ]
+
+    def set_gguf_parameters(self):
+        hparams = self.hparams
+        n_head = hparams.get("num_attention_heads", hparams.get("num_heads"))
+        if n_head is None:
+            raise ValueError("LFM2 config is missing num_attention_heads")
+
+        head_dim = hparams.get("head_dim", hparams["hidden_size"] // n_head)
+
+        self.gguf_writer.add_block_count(self.block_count)
+        self.gguf_writer.add_context_length(hparams["max_position_embeddings"])
+        self.gguf_writer.add_embedding_length(hparams["hidden_size"])
+        self.gguf_writer.add_feed_forward_length(self._feed_forward_length())
+        self.gguf_writer.add_head_count(n_head)
+        self.gguf_writer.add_head_count_kv(self._kv_head_counts())
+        self.gguf_writer.add_key_length(head_dim)
+        self.gguf_writer.add_value_length(head_dim)
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+
+        if (rope_theta := self._rope_theta()) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
+
+        self.gguf_writer.add_layer_norm_rms_eps(hparams["norm_eps"])
+        self.gguf_writer.add_vocab_size(hparams["vocab_size"])
+        self.gguf_writer.add_shortconv_l_cache(hparams["conv_L_cache"])
+        self.gguf_writer.add_file_type(self.ftype)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if "vision_tower" in name or "multi_modal_projector" in name or name.startswith("audio_"):
+            return []
+
+        name = name.replace("language_model.", "")
+        name = name.replace("lfm.", "model.")
+
+        if "conv.conv" in name:
+            data_torch = data_torch.squeeze(1)
+
+        return super().modify_tensors(data_torch, name, bid)
+
+
+@Model.register("Lfm2VlForConditionalGeneration")
+class LFM2VLTextModel(LFM2Model):
+    model_arch = gguf.MODEL_ARCH.LFM2
+
+    def translate_hparams(self, hparams: dict[str, Any]) -> dict[str, Any]:
+        return dict(hparams["text_config"])
+
+
+@Model.register("Lfm2MoeForCausalLM")
+class LFM2MoeModel(LFM2Model):
+    model_arch = gguf.MODEL_ARCH.LFM2MOE
+
+    _experts: list[dict[str, Tensor]] | None = None
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        hparams = self.hparams
+        self.gguf_writer.add_expert_feed_forward_length(hparams["moe_intermediate_size"])
+        self.gguf_writer.add_leading_dense_block_count(hparams["num_dense_layers"])
+        self.gguf_writer.add_expert_count(hparams["num_experts"])
+        self.gguf_writer.add_expert_used_count(hparams["num_experts_per_tok"])
+        self.gguf_writer.add_expert_weights_scale(float(hparams.get("routed_scaling_factor", 1.0)))
+        self.gguf_writer.add_expert_weights_norm(bool(hparams.get("norm_topk_prob", False)))
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".expert_bias"):
+            name = name + ".bias"
+
+        if ".feed_forward.experts." not in name:
+            return super().modify_tensors(data_torch, name, bid)
+
+        assert bid is not None
+        n_experts = self.hparams["num_experts"]
+        expert_weights = ("w1", "w2", "w3")
+
+        if self._experts is None:
+            self._experts = [{} for _ in range(self.block_count)]
+
+        self._experts[bid][name] = data_torch
+        if len(self._experts[bid]) < n_experts * len(expert_weights):
+            return []
+
+        tensors: list[tuple[str, Tensor]] = []
+        for w_name in expert_weights:
+            datas: list[Tensor] = []
+            for xid in range(n_experts):
+                ename = f"model.layers.{bid}.feed_forward.experts.{xid}.{w_name}.weight"
+                datas.append(self._experts[bid][ename])
+                del self._experts[bid][ename]
+
+            merged_name = f"layers.{bid}.feed_forward.experts.{w_name}.weight"
+            tensors.extend(super().modify_tensors(torch.stack(datas, dim=0), merged_name, bid))
+
+        return tensors
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+
+        if self._experts is not None:
+            experts = [k for d in self._experts for k in d.keys()]
+            if len(experts) > 0:
+                raise ValueError(f"Unprocessed experts: {experts}")
+
+
+class LFM2VLMMProjConverter:
+    def __init__(
+        self,
+        dir_model: Path,
+        ftype: gguf.LlamaFileType,
+        fname_out: Path,
+        is_big_endian: bool = False,
+        use_temp_file: bool = False,
+        dry_run: bool = False,
+    ):
+        self.dir_model = dir_model
+        self.ftype = ftype
+        if self.ftype == gguf.LlamaFileType.GUESSED:
+            self.ftype = gguf.LlamaFileType.MOSTLY_F16
+        if self.ftype not in (gguf.LlamaFileType.ALL_F32, gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.MOSTLY_BF16):
+            raise ValueError("--mmproj supports only f32, f16, bf16, and auto outtypes")
+
+        self.fname_out = fname_out
+        self.hparams = Model.load_hparams(dir_model)
+        self.vision_hparams = self.hparams["vision_config"]
+        self.text_hparams = self.hparams["text_config"]
+        vision_feature_layers_to_drop = -(self.hparams.get("vision_feature_layer", -1) + 1)
+        self.block_count = self.vision_hparams["num_hidden_layers"] - vision_feature_layers_to_drop
+        self.tensor_map = gguf.get_tensor_name_map(gguf.MODEL_ARCH.MMPROJ, self.block_count)
+        self.gguf_writer = gguf.GGUFWriter(
+            path=None,
+            arch=gguf.MODEL_ARCH_NAMES[gguf.MODEL_ARCH.MMPROJ],
+            endianess=gguf.GGUFEndian.BIG if is_big_endian else gguf.GGUFEndian.LITTLE,
+            use_temp_file=use_temp_file,
+            dry_run=dry_run,
+        )
+        downsample_factor = self.hparams.get("downsample_factor", 2)
+        self.projector_input_dim = self.vision_hparams["hidden_size"] * downsample_factor ** 2
+        self.has_projector_input_norm = False
+        self.part_names = Model.get_model_part_names(dir_model, "model", ".safetensors")
+        self.is_safetensors = len(self.part_names) > 0
+        if not self.is_safetensors:
+            self.part_names = Model.get_model_part_names(dir_model, "pytorch_model", ".bin")
+
+    def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
+        for part_name in self.part_names:
+            logger.info(f"gguf: loading model part '{part_name}'")
+            if self.is_safetensors:
+                from safetensors import safe_open
+                with safe_open(self.dir_model / part_name, framework="pt", device="cpu") as model_part:
+                    for name in model_part.keys():
+                        yield name, model_part.get_tensor(name)
+            else:
+                model_part = torch.load(str(self.dir_model / part_name), map_location="cpu", mmap=True, weights_only=True)
+                for name, data in model_part.items():
+                    yield name, data
+
+    def map_tensor_name(self, name: str) -> str:
+        new_name = self.tensor_map.get_name(key=name, try_suffixes=(".weight", ".bias"))
+        if new_name is None:
+            raise ValueError(f"Can not map tensor {name!r}")
+        return new_name
+
+    def _tensor_qtype(self, new_name: str, data: Tensor) -> gguf.GGMLQuantizationType:
+        if data.ndim <= 1 or not new_name.endswith(".weight"):
+            return gguf.GGMLQuantizationType.F32
+        if self.ftype == gguf.LlamaFileType.ALL_F32:
+            return gguf.GGMLQuantizationType.F32
+        if self.ftype == gguf.LlamaFileType.MOSTLY_BF16:
+            return gguf.GGMLQuantizationType.BF16
+        return gguf.GGMLQuantizationType.F16
+
+    def _add_tensor(self, new_name: str, data_torch: Tensor) -> None:
+        old_dtype = data_torch.dtype
+        if data_torch.dtype not in (torch.float16, torch.float32):
+            data_torch = data_torch.to(torch.float32)
+
+        qtype = self._tensor_qtype(new_name, data_torch)
+        data = gguf.quants.quantize(data_torch.squeeze().numpy(), qtype)
+        self.gguf_writer.add_tensor(new_name, data, raw_dtype=qtype)
+        logger.info(f"{new_name}, {old_dtype} --> {qtype.name}, shape = {data_torch.shape}")
+
+    def _prepare_tensor(self, name: str, data_torch: Tensor) -> None:
+        if "vision_tower" not in name and "multi_modal_projector" not in name:
+            return
+
+        name = name.replace("model.vision_tower.", "vision_tower.")
+        name = name.replace("model.multi_modal_projector.", "multi_modal_projector.")
+
+        layer_match = re.search(r"encoder\.layers\.(\d+)\.", name)
+        if layer_match is not None and int(layer_match.group(1)) >= self.block_count:
+            return
+
+        patch_size = self.vision_hparams["patch_size"]
+        if name.endswith("patch_embedding.weight") and data_torch.ndim == 2:
+            data_torch = data_torch.view(data_torch.shape[0], patch_size, patch_size, 3).permute(0, 3, 1, 2).contiguous()
+
+        new_name = self.map_tensor_name(name)
+        if new_name == "mm.1.weight":
+            self.projector_input_dim = data_torch.shape[1]
+        if new_name.startswith("mm.input_norm."):
+            self.has_projector_input_norm = True
+
+        self._add_tensor(new_name, data_torch)
+
+    def _add_projector_input_norm_if_missing(self) -> None:
+        if self.has_projector_input_norm:
+            return
+        logger.info("gguf: adding synthetic LFM2-VL projector input norm")
+        self.gguf_writer.add_tensor("mm.input_norm.weight", np.ones(self.projector_input_dim, dtype=np.float32), raw_dtype=gguf.GGMLQuantizationType.F32)
+        self.gguf_writer.add_tensor("mm.input_norm.bias", np.zeros(self.projector_input_dim, dtype=np.float32), raw_dtype=gguf.GGMLQuantizationType.F32)
+
+    def _load_preprocessor_params(self) -> dict[str, Any]:
+        for name in ("preprocessor_config.json", "processor_config.json"):
+            path = self.dir_model / name
+            if path.exists():
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+        return {}
+
+    def _prepare_metadata(self) -> None:
+        image_size = self.vision_hparams.get("image_size", self.hparams.get("tile_size", 256))
+        preprocessor = self._load_preprocessor_params()
+
+        self.gguf_writer.add_type(gguf.GGUFType.MODEL)
+        self.gguf_writer.add_name(f"{self.dir_model.name} mmproj")
+        self.gguf_writer.add_clip_has_vision_encoder(True)
+        self.gguf_writer.add_clip_has_audio_encoder(False)
+        self.gguf_writer.add_clip_projector_type("lfm2")
+        self.gguf_writer.add_vision_embedding_length(self.vision_hparams["hidden_size"])
+        self.gguf_writer.add_vision_feed_forward_length(self.vision_hparams["intermediate_size"])
+        self.gguf_writer.add_vision_block_count(self.block_count)
+        self.gguf_writer.add_vision_head_count(self.vision_hparams["num_attention_heads"])
+        self.gguf_writer.add_vision_projection_dim(self.text_hparams["hidden_size"])
+        self.gguf_writer.add_vision_image_size(image_size)
+        self.gguf_writer.add_vision_preproc_image_size(image_size)
+        self.gguf_writer.add_vision_patch_size(self.vision_hparams["patch_size"])
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.vision_hparams["layer_norm_eps"])
+        self.gguf_writer.add_vision_projector_scale_factor(self.hparams.get("downsample_factor", 2))
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_image_mean(preprocessor.get("image_mean", [0.5, 0.5, 0.5]))
+        self.gguf_writer.add_vision_image_std(preprocessor.get("image_std", [0.5, 0.5, 0.5]))
+        self.gguf_writer.add_file_type(self.ftype)
+        self.gguf_writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
+
+    def write(self) -> None:
+        for name, data_torch in self.get_tensors():
+            self._prepare_tensor(name, data_torch)
+        self._add_projector_input_norm_if_missing()
+        self._prepare_metadata()
+
+        if self.fname_out.is_dir():
+            output_type = "F32" if self.ftype == gguf.LlamaFileType.ALL_F32 else "BF16" if self.ftype == gguf.LlamaFileType.MOSTLY_BF16 else "F16"
+            self.fname_out = self.fname_out / f"mmproj-model-{output_type}.gguf"
+
+        self.gguf_writer.write_header_to_file(path=self.fname_out)
+        self.gguf_writer.write_kv_data_to_file()
+        self.gguf_writer.write_tensors_to_file(progress=True)
+        self.gguf_writer.close()
 
 
 @Model.register("DeciLMForCausalLM")
@@ -5610,6 +5915,10 @@ def parse_args() -> argparse.Namespace:
         help="extract only the vocab",
     )
     parser.add_argument(
+        "--mmproj", action="store_true",
+        help="export the LFM2-VL vision projector instead of the text model",
+    )
+    parser.add_argument(
         "--outfile", type=Path,
         help="path to write to; default: based on input. {ftype} will be replaced by the outtype.",
     )
@@ -5731,6 +6040,24 @@ def main() -> None:
     with torch.inference_mode():
         output_type = ftype_map[args.outtype]
         model_architecture = hparams["architectures"][0]
+
+        if args.mmproj:
+            if model_architecture != "Lfm2VlForConditionalGeneration":
+                logger.error("--mmproj is currently supported only for Lfm2VlForConditionalGeneration")
+                sys.exit(1)
+
+            logger.info("Exporting LFM2-VL vision projector...")
+            mmproj = LFM2VLMMProjConverter(
+                dir_model=dir_model,
+                ftype=output_type,
+                fname_out=fname_out,
+                is_big_endian=args.bigendian,
+                use_temp_file=args.use_temp_file,
+                dry_run=args.dry_run,
+            )
+            mmproj.write()
+            logger.info(f"LFM2-VL vision projector successfully exported to {mmproj.fname_out}")
+            return
 
         try:
             model_class = Model.from_model_architecture(model_architecture)
